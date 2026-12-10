@@ -1301,7 +1301,8 @@ class JumpTest(unittest.TestCase):
         def fake_run(command):
             calls.append(command)
 
-        self.assertTrue(tui.perform_jump(self.view(), run=fake_run))
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux"}):
+            self.assertTrue(tui.perform_jump(self.view(), run=fake_run))
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0][1], "switch-client")
 
