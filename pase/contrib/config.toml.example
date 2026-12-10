@@ -1,0 +1,95 @@
+# PASE configuration — copy to ~/.config/pase/config.toml
+#
+# Every key below is optional. Environment variables win over this file.
+# `pase` (no command) is the expanded live `sessions-ls` list; `pase returns`
+# is the checkpoint list and `pase checkpoint "<next action>"` is the only thing
+# that creates an item. `pase summarize` (alias: `pase analyze`) caches a
+# conversation-only per-session summary (no items, no git, no tools).
+# Sync only discovers sessions and ingests transcript deltas by default.
+# Local Ollama defaults to a 2048-token context, so the digest is deliberately
+# small (6000 chars ≈ 1500 tokens). See pase/README.md to raise it.
+
+[llm]
+# Pick one backend. Default: "ollama". Uncomment exactly one block below.
+# Environment overrides win: PASE_LLM_BACKEND, PASE_LLM_MODEL,
+# PASE_LLM_BASE_URL, PASE_LLM_API_KEY.
+# backend = "ollama"
+
+# --- ollama / generic OpenAI-compatible (default) --------------------------
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "gemma3:1b"
+# api_key = "ollama"          # optional for local Ollama
+
+# --- deepseek --------------------------------------------------------------
+# backend = "deepseek"
+# base_url = "https://api.deepseek.com"
+# model = "deepseek-flash"   # deepseek-v4-pro is also valid
+# api_key_env = "DEEPSEEK_API_KEY"
+# api_key = ""               # alternatively set the key here
+# Privacy: the bounded digest is sent to api.deepseek.com.
+
+# --- opencode CLI ----------------------------------------------------------
+# backend = "opencode"
+# model = "opencode-go/deepseek-v4.1-flash"
+# Also valid: "deepseek/deepseek-v4-pro" (uses the auth stored in OpenCode)
+# and "opencode/deepseek-v4.1-flash".
+# opencode_bin = "opencode"
+# Each run creates an archived OpenCode session (out of session lists).
+# When pi is installed, PASE uses pi instead (ephemeral, no session at all);
+# set prefer_pi = false to keep the OpenCode CLI.
+# prefer_pi = true
+# pi_bin = "pi"
+
+# --- pi CLI ----------------------------------------------------------------
+# backend = "pi"
+# model = "opencode-go/deepseek-v4.1-flash"
+# `pi -p --no-session` is ephemeral: nothing appears in desktop/mobile session
+# lists. Tools, MCP servers, skills and context files are disabled for the run.
+# pi_bin = "pi"
+
+timeout = 60
+max_digest_chars = 6000
+retry_seconds = 300         # backoff between failed analyses
+max_attempts = 5            # then the queue row is dead-lettered (status=failed)
+enabled = true
+
+[discovery]
+# sessions_ls = "/Users/you/bin/sessions-ls"
+# claude_dir = "~/.claude/projects"
+# opencode_db = "~/.local/share/opencode/opencode.db"
+
+[sync]
+watch_interval = 120
+# Never create a work item from a discovered session. Only a deliberate
+# `pase checkpoint` creates items in v2.
+auto_items = false
+# `pase sync` is deterministic by default; `pase sync --analyze` opts in.
+auto_analyze = false
+# Run the model during the opportunistic sync that precedes every command.
+# Off by default so `pase` never blocks on a slow endpoint.
+analyze_on_invocation = false
+
+[inbox]
+# These settings apply to `pase returns` (the checkpoint list), not to the
+# default live view: `pase` always lists exactly what sessions-ls shows.
+# The return view only shows deliberate checkpoints; --all shows legacy items.
+only_checkpointed = true
+max_rows = 5
+# Hide items whose live sessions are all still working.
+hide_working = true
+
+[live]
+# The live tab summarizes pending sessions in the background once the first
+# frame is drawn. Summaries are conversation-only (no tools/git), never create
+# work items, and never block keys/drawing.
+# Set auto_analyze = false for a read-only TUI.
+auto_analyze = true
+# How many of the least recently active sessions one open processes. The next
+# open continues with the following batch; completed summaries are not re-run.
+# `pase summarize --pending` uses the same cap, `--all` ignores it.
+summary_batch = 5
+# Legacy key, accepted for compatibility with older configs.
+auto_analyze_working = true
+# The same one-shot pass is available from a script:
+#   pase summarize --pending     (alias: pase analyze --pending)
+# Both share <state.db>.brief.lock and skip silently when the other is running.

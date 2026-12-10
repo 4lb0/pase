@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pase"
+version = "0.1.0"
+description = "Pending Agent Session Evaluation: what unfinished agent work needs me"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Rodrigo Arce" }]
+
+[project.scripts]
+pase = "pase.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pase*"]
+
+[tool.setuptools.package-data]
+pase = ["contrib/*"]

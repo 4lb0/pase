@@ -1,0 +1,7 @@
+# PASE — scheduled sync snippets
+#
+# These are examples, not installed by PASE. Edit the absolute paths, then use:
+#   crontab -e
+#
+# Every two minutes. The lock makes overlapping runs harmless.
+*/2 * * * * PASE_DB="$HOME/.local/share/pase/state.db" PASE_SESSIONS_LS="$HOME/bin/sessions-ls" "$HOME/self/sessions-ls/pase/bin/pase" sync >>"$HOME/.local/share/pase/sync.log" 2>&1

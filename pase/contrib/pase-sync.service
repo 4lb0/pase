@@ -1,0 +1,15 @@
+# PASE sync (systemd --user service). Ship only; install manually:
+#   mkdir -p ~/.config/systemd/user
+#   cp pase-sync.service pase-sync.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now pase-sync.timer
+
+[Unit]
+Description=PASE agent-session continuity sync
+Documentation=file:%h/self/sessions-ls/pase/README.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/self/sessions-ls/pase/bin/pase sync
+Environment=PASE_DB=%h/.local/share/pase/state.db
+Environment=PASE_SESSIONS_LS=%h/bin/sessions-ls
