@@ -17,6 +17,7 @@ from .models import DiscoveredSession
 from .readers.base import UnsupportedTranscript
 from .readers.claude import ClaudeReader
 from .readers.opencode import OpenCodeReader
+from .readers.pi import PiReader
 
 TRIGGER_STATUSES = ("awaiting", "question", "approval")
 LOCK_STALE_SECONDS = 3600
@@ -186,6 +187,61 @@ def run(
             return report
     finally:
         conn.close()
+
+
+def ingest_one(
+    conn,
+    cfg,
+    ds: DiscoveredSession,
+    now_ts: int | None = None,
+    log=None,
+):
+    """Persist one discovered session and ingest its transcript.
+
+    Unlike :func:`run`, this touches exactly one row: no work items, no
+    analysis queue and no detach pass. The TUI uses it to read a past
+    conversation it discovered from an agent store before summarizing it.
+    Returns the stored ``sessions`` row.
+    """
+    now = now_ts if now_ts is not None else int(time.time())
+    project = ds.project or (
+        os.path.basename(ds.cwd.rstrip("/")) if ds.cwd else ""
+    )
+    last_activity = int(ds.last_activity) if ds.last_activity else None
+    existing = conn.execute(
+        "SELECT key FROM sessions WHERE key=?", (ds.key,)
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            "INSERT INTO sessions (key, kind, session_id, work_item_id, name, "
+            "cwd, project, tmux_target, tmux_pane, status, confirmed, "
+            "transcript_kind, transcript_path, last_activity, last_seen, "
+            "detached, analyzed_upto, created_at, updated_at) "
+            "VALUES (?, ?, ?, NULL, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, 1, "
+            "0, ?, ?)",
+            (
+                ds.key, ds.kind, ds.session_id, ds.name, ds.cwd, project,
+                ds.status, int(ds.confirmed), ds.transcript_kind,
+                ds.transcript_path, last_activity, now, now, now,
+            ),
+        )
+    else:
+        conn.execute(
+            "UPDATE sessions SET name=?, cwd=?, project=?, status=?, "
+            "confirmed=?, transcript_kind=?, transcript_path=?, "
+            "last_activity=COALESCE(?, last_activity), last_seen=?, "
+            "detached=1, updated_at=? WHERE key=?",
+            (
+                ds.name, ds.cwd, project, ds.status, int(ds.confirmed),
+                ds.transcript_kind, ds.transcript_path, last_activity, now,
+                now, ds.key,
+            ),
+        )
+    conn.commit()
+    _ingest(conn, cfg, ds, log or (lambda *_: None))
+    return conn.execute(
+        "SELECT * FROM sessions WHERE key=?", (ds.key,)
+    ).fetchone()
 
 
 def _discover(cfg, discover, report: dict, log) -> list[DiscoveredSession] | None:
@@ -375,6 +431,8 @@ def _ingest(conn, cfg, ds: DiscoveredSession, log) -> int:
 
 
 def _reader_for(ds: DiscoveredSession):
+    if ds.kind == "pi" or ds.transcript_kind == "pi-jsonl":
+        return PiReader()
     if ds.transcript_kind == "jsonl" or ds.kind == "claude":
         return ClaudeReader()
     if ds.transcript_kind == "sqlite" or ds.kind == "opencode":

@@ -938,3 +938,24 @@ class HistoryBuildTest(LiveFixture):
         self.assertTrue(view["summarized"])
         self.assertIn("[close]", view["badges"])
         self.assertIn("[inactive]", view["badges"])
+
+    def test_ensure_past_session_ingests_a_history_row(self):
+        conn = self.connect()
+        past = self.claude_session(sid="past-tui")
+        view = {
+            "key": "claude:past-tui", "kind": "claude",
+            "session_id": "past-tui", "title": "Past work",
+            "cwd": str(self.tmp / "proj"),
+            "last_activity": 1_700_000_000,
+            "transcript_kind": "jsonl", "transcript_path": past.transcript_path,
+        }
+        row = live.ensure_past_session(conn, self.cfg, view)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["detached"], 1)
+        events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE session_key='claude:past-tui'"
+        ).fetchone()[0]
+        self.assertGreater(events, 0)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM work_items").fetchone()[0], 0
+        )

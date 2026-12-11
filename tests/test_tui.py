@@ -1668,6 +1668,28 @@ class PastSessionOpenTest(unittest.TestCase):
         self.assertTrue(app.running)
         self.assertIn("no reopen command", app.state.message)
 
+    def test_r_on_a_past_row_ingests_and_summarizes_it(self):
+        app, _opened, _jumps = self.app()
+        app.conn = mock.Mock()
+        session = {"key": "claude:s1"}
+        summary = mock.Mock()
+        with mock.patch(
+            "pase.tui.live.ensure_past_session", return_value=session
+        ) as ensure, mock.patch("pase.tui.analysis.preflight"), \
+                mock.patch(
+                    "pase.tui.summaries.summarize_session",
+                    return_value=summary,
+                ) as summarize, \
+                mock.patch("pase.tui.live.cache_summary") as cache, \
+                mock.patch.object(app.live, "refresh", return_value=True), \
+                mock.patch.object(app, "draw"):
+            self.assertTrue(app.summarize_selected())
+        ensure.assert_called_once_with(app.conn, app.cfg,
+                                       app.live.selected_view())
+        summarize.assert_called_once_with(app.conn, app.cfg, session)
+        cache.assert_called_once_with(app.conn, session, summary)
+        self.assertIn("summarized claude:s1", app.state.message)
+
 
 class HistoryPaginationTest(unittest.TestCase):
     def test_ctrl_b_and_ctrl_f_are_page_keys(self):

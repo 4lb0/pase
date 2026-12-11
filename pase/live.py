@@ -29,6 +29,7 @@ from .models import (
     CLOSE_LABELS,
     CLOSE_SAFE,
     SOURCE_LLM,
+    DiscoveredSession,
 )
 from .readers.base import clean_text
 
@@ -653,6 +654,38 @@ def _stored_past(conn) -> list:
             transcript_path=row["transcript_path"],
         ))
     return out
+
+
+def past_discovered(view: dict) -> DiscoveredSession | None:
+    """Turn one TUI past row into the adapter type used by sync/readers."""
+    kind = str(view.get("kind") or "").strip()
+    session_id = str(view.get("session_id") or "").strip()
+    if not kind or not session_id:
+        return None
+    return DiscoveredSession(
+        kind=kind,
+        session_id=session_id,
+        status="awaiting",
+        name=str(view.get("title") or view.get("name") or ""),
+        cwd=str(view.get("cwd") or ""),
+        last_activity=view.get("last_activity"),
+        confirmed=True,
+        transcript_kind=view.get("transcript_kind"),
+        transcript_path=view.get("transcript_path"),
+    )
+
+
+def ensure_past_session(conn, cfg, view: dict):
+    """Store and ingest a past conversation so it can be summarized.
+
+    The TUI's history rows come from the agents' stores, not from PASE's DB.
+    ``r`` on one of them first persists the row and reads its transcript with
+    the normal reader, then the caller can summarize the stored events.
+    """
+    ds = past_discovered(view)
+    if ds is None:
+        return None
+    return sync.ingest_one(conn, cfg, ds)
 
 
 def _history_page(rows: list, active_count: int, page: int,

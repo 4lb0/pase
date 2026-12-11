@@ -48,6 +48,29 @@ class SyncTest(PaseTest):
         self.assertEqual(len(queue), 1)
         self.assertEqual(queue[0]["status"], "done")
 
+    def test_ingest_one_stores_a_detached_session_without_items(self):
+        ds = self.claude_session(sid="past-1")
+        conn = self.connect()
+        row = sync.ingest_one(conn, self.cfg, ds)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["key"], ds.key)
+        self.assertEqual(row["detached"], 1)
+        self.assertEqual(row["status"], "awaiting")
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM work_items").fetchone()[0], 0
+        )
+        events = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE session_key=?", (ds.key,)
+        ).fetchone()[0]
+        self.assertGreater(events, 0)
+
+        # A second call is incremental and does not duplicate events.
+        sync.ingest_one(conn, self.cfg, ds)
+        again = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE session_key=?", (ds.key,)
+        ).fetchone()[0]
+        self.assertEqual(again, events)
+
     def test_delta_while_awaiting_enqueues_again(self):
         ds = self.claude_session()
         self.run_sync([ds])

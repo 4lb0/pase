@@ -1418,7 +1418,8 @@ HELP_LINES = (
     "  ← / h          detail/resume: back to the list",
     "                 live list: no-op · returns list: switch to live",
     "  Esc / ⌫        same as ← in detail/resume (Esc quits in the list)",
-    "  r              live: re-summarize the selected session · returns: detail",
+    "  r              live/history: re-summarize the selected session",
+    "                 returns: open the full detail",
     "  D              live: close the selected tmux pane (D again confirms)",
     "  c              copy the continuation prompt (or the live expansion)",
     "  a              returns tab: toggle --all (legacy/analysis items)",
@@ -1881,12 +1882,7 @@ class PaseTui:
                 state.open_resume(self.conn, self.cfg)
         elif key == "r":
             if self.tab == "live":
-                if _value(state.selected_view(), "inactive", False):
-                    self._set_message(
-                        "past session · Enter reopens it in its agent"
-                    )
-                else:
-                    self.summarize_selected()
+                self.summarize_selected()
             else:
                 state.open_detail(self.conn, self.cfg)
         elif key == "D":
@@ -1982,10 +1978,7 @@ class PaseTui:
                 self.refresh(clear_cache=True)
         elif key == "r" and self.tab == "live" and pause_key is None:
             # Re-summarize from the live detail, keeping the detail open.
-            if _value(state.selected_view(), "inactive", False):
-                self._set_message("past session · Enter reopens it in its agent")
-            else:
-                self.summarize_selected()
+            self.summarize_selected()
         elif pause_key is not None and key == pause_key:
             if alternate == "detail":
                 state.open_detail(self.conn, self.cfg)
@@ -2033,17 +2026,35 @@ class PaseTui:
                               else "refresh failed")
 
     def summarize_selected(self) -> bool:
-        """Re-summarize the selected live session and refresh its row."""
+        """Re-summarize the selected live or past session and refresh its row."""
         view = self.live.selected_view()
         if view is None:
             self._set_message("nothing selected")
             return False
         key = _view_id(view)
-        session = db.resolve_session(self.conn, key) if self.conn is not None \
-            else None
-        if session is None:
-            self._set_message(f"no such session: {key}")
-            return False
+        inactive = _value(view, "inactive", False)
+        if inactive:
+            if self.conn is None:
+                self._set_message(f"no state DB for {key}")
+                return False
+            self._set_message(f"reading {key}…")
+            self.draw()
+            try:
+                session = live.ensure_past_session(self.conn, self.cfg, view)
+            except Exception as exc:
+                self._set_message(f"{key}: could not read transcript: {exc}")
+                return False
+            if session is None:
+                self._set_message(f"no transcript handle for {key}")
+                return False
+        else:
+            session = (
+                db.resolve_session(self.conn, key)
+                if self.conn is not None else None
+            )
+            if session is None:
+                self._set_message(f"no such session: {key}")
+                return False
         self._set_message(f"summarizing {key}…")
         self.draw()
         try:

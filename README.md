@@ -227,7 +227,8 @@ shows only history and the live rows return on the first page. `↑`/`↓` and
 `j`/`k` stay one-row cursor movement. `Enter` on a past row reopens that
 conversation in its own agent (the same cwd) and closes PASE: inside tmux it
 replaces PASE in its pane, outside tmux it takes over the terminal. Past
-sessions are not summarized automatically.
+sessions are not summarized automatically; `r` reads the selected transcript
+and summarizes it on demand.
 `Tab` or `v` switches to **returns** (the checkpoint list); the same key comes
 back. The live tab re-reads `sessions-ls` once per second, like the `sl` picker,
 so status, name, age and pinned order move without pressing `R`. That tick
@@ -311,7 +312,7 @@ open with a status message.
 | `→` / `l` | live/returns list: open the full detail |
 | `←` / `h` | detail/resume: back to the list · live list: no-op · returns list: switch to live |
 | `Esc` / `Backspace` | same as `←` in detail/resume (in the list, `Esc` quits) |
-| `r` | live: re-summarize the selected session · returns: full detail |
+| `r` | live/history: re-summarize the selected session (a past row is read from its transcript first) · returns: full detail |
 | `D` | live: close the selected session's tmux pane (press `D` again within 5 s to confirm; the PASE pane is never targeted) |
 | `c` | copy the live summary, or the continuation prompt on returns (`pbcopy`/`wl-copy`/`xclip`/`xsel`) |
 | `a` | returns tab: toggle `--all` (legacy/analysis items included) |
@@ -390,7 +391,7 @@ cleanly on Ctrl-C.
 
 ## Transcript readers
 
-Both readers implement `iter_new_events(session, cursor) -> (events, cursor)`
+The readers implement `iter_new_events(session, cursor) -> (events, cursor)`
 and are opened read-only.
 
 - **Claude Code JSONL** — byte-offset cursor per file in `session_cursors`.
@@ -418,6 +419,12 @@ and are opened read-only.
   `session_message.data.content`. Reasoning and idle rows are dropped. A
   missing database is recorded as a session issue. Pre-v2 `message`/`part`-only
   sessions are recorded as `skipped/unavailable`, never crash.
+- **pi JSONL** — byte-offset cursor per file, same truncation/inode handling as
+  Claude. Reads `message` entries with a `user` or `assistant` role: text
+  blocks become prose, `toolCall` blocks become one-line tool summaries, and
+  `thinking`/`toolResult` blocks are dropped. `compaction` and
+  `branch_summary` entries become compact markers. This also fixes ingestion
+  for live pi sessions, which previously went through the Claude reader.
 
 Raw payloads, tool results, file contents, grep dumps, base64 and ANSI are never
 stored as events and never reach the model.
