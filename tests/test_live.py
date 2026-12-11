@@ -883,13 +883,16 @@ class HistoryBuildTest(LiveFixture):
         self.assertEqual(first["sessions"][1]["badges"][0], "[inactive]")
 
         self.assertEqual(second["history_page"], 1)
-        self.assertEqual(second["count"], 21)
-        self.assertEqual(second["sessions"][0]["key"], "claude:live")
-        self.assertEqual(second["sessions"][1]["title"], "Past work 19")
+        self.assertEqual(second["count"], 20)
+        self.assertTrue(second["sessions"][0]["inactive"])
+        self.assertEqual(second["sessions"][0]["title"], "Past work 19")
+        self.assertNotIn(
+            "claude:live", [view["key"] for view in second["sessions"]]
+        )
         self.assertTrue(second["history_has_newer"])
 
         self.assertEqual(third["history_page"], 2)
-        self.assertEqual(third["count"], 7)
+        self.assertEqual(third["count"], 6)
         self.assertFalse(third["history_has_older"])
 
         unfilled = live.build(conn, self.cfg, now=now, past=rows,

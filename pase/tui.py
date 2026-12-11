@@ -2178,9 +2178,11 @@ class PaseTui:
                 1 for view in state.views
                 if _value(view, "status", "") in ("awaiting", "question", "approval")
             )
-            bits = ["live"]
+            bits = ["live" if state.history_page == 0 else "history"]
             if state.query:
                 bits.append(f"{count}/{len(state.all_views)} sessions")
+            elif state.history_page > 0:
+                bits.append(f"{past} past")
             else:
                 bits.append(f"{active} live")
                 if past:

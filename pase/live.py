@@ -660,9 +660,9 @@ def _history_page(rows: list, active_count: int, page: int,
     """Slice the past list into pages of *size*, active rows included in page 0.
 
     With *fill* (the TUI default) page 0 completes ``size`` rows with live
-    sessions; every later page is a full ``size`` of older conversations. With
-    ``fill=False`` (``pase --history``) page 0 shows ``size`` past rows in
-    addition to the live ones. Active rows are always shown.
+    sessions; every later page is a full ``size`` of older conversations and
+    does **not** repeat the live rows. With ``fill=False`` (``pase --history``)
+    page 0 shows ``size`` past rows in addition to the live ones.
     """
     size = max(1, int(size or HISTORY_PAGE_SIZE))
     total = len(rows)
@@ -773,9 +773,16 @@ def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
     history_views = [
         _past_view(row, summaries.get(row.key), now) for row in page_rows
     ]
+    # Page 0 mixes live rows with the newest history. Older pages are history
+    # only: paging back should not keep the same live rows pinned on screen.
+    sessions = (
+        views + history_views
+        if page == 0 or not history_fill
+        else history_views
+    )
     doc.update({
-        "sessions": views + history_views,
-        "count": len(views) + len(history_views),
+        "sessions": sessions,
+        "count": len(sessions),
         "history_page": page,
         "history_pages": pages,
         "history_total": len(rows),

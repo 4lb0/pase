@@ -222,7 +222,8 @@ The first page completes **20 rows**: every live session first, then the most
 recent past conversations (OpenCode, Claude Code and pi stores) until 20. Past
 rows carry a `◇` glyph and an `[inactive]` badge; they are conversations that
 are no longer attached to a tmux pane. `PgUp`/`PgDn` (or `[`/`]`, or
-`Ctrl-B`/`Ctrl-F`) page through 20 older conversations at a time; `↑`/`↓` and
+`Ctrl-B`/`Ctrl-F`) page through 20 older conversations at a time; paging back
+shows only history and the live rows return on the first page. `↑`/`↓` and
 `j`/`k` stay one-row cursor movement. `Enter` on a past row reopens that
 conversation in its own agent (the same cwd) and closes PASE: inside tmux it
 replaces PASE in its pane, outside tmux it takes over the terminal. Past
