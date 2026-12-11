@@ -77,6 +77,17 @@ class DiscoveryTest(PaseTest):
         parsed = sessions_ls.parse(json.dumps(payload), self.cfg)
         self.assertEqual([p.key for p in parsed], ["opencode:x", "claude:y"])
 
+    def test_skips_pase_summarizer_rows(self):
+        payload = [{
+            "kind": "pi", "session_id": "summary", "status": "working",
+            "name": "PASE summary",
+        }, {
+            "kind": "pi", "session_id": "real", "status": "awaiting",
+            "name": "Real work",
+        }]
+        parsed = sessions_ls.parse(json.dumps(payload), self.cfg)
+        self.assertEqual([p.key for p in parsed], ["pi:real"])
+
     def test_invalid_json_raises(self):
         with self.assertRaises(sessions_ls.DiscoveryError):
             sessions_ls.parse("{not json", self.cfg)

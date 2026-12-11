@@ -37,6 +37,7 @@ CHECKPOINT_ORIGIN = "checkpoint"
 RECENT_EVENTS = 8
 WHY_LIMIT = 220
 LAST_LIMIT = 220
+HISTORY_PAGE_SIZE = 20
 
 # ANSI used by the live detail view (``pase show`` and the TUI detail).
 BOLD = "\x1b[1m"
@@ -53,6 +54,7 @@ STATUS_COLORS = {
     "question": "\x1b[36m",
     "approval": "\x1b[1;31m",
     "unknown": DIM,
+    "inactive": DIM,
 }
 EVENT_COLORS = {
     "assistant": "\x1b[32m",
@@ -66,6 +68,7 @@ BADGE_COLORS = {
     "[needs you]": "\x1b[1;31m",
     "[unsummarized]": "\x1b[33m",
     "[stale]": DIM,
+    "[inactive]": DIM,
     # Legacy brief badges (older rows/tests).
     "[analyzed]": "\x1b[36m",
     "[unanalyzed]": "\x1b[33m",
@@ -412,6 +415,8 @@ def _session_view(
         "kind": kind,
         "session_id": session_id,
         "status": status or "unknown",
+        "active": True,
+        "inactive": False,
         "name": (name or "").strip(),
         "title": title,
         "original_title": original_title,
@@ -524,12 +529,178 @@ def _view_from_row(conn, row, now: float, git_cache: dict,
     )
 
 
+def _past_summaries(conn, keys: list[str]) -> dict:
+    if not keys:
+        return {}
+    out: dict = {}
+    # SQLite builds allow far fewer bound parameters than a big --history N.
+    for start in range(0, len(keys), 500):
+        chunk = keys[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT * FROM session_summaries "
+            f"WHERE session_key IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        out.update({row["session_key"]: row for row in rows})
+    return out
+
+
+def _past_view(past, summary, now: float) -> dict:
+    """Lightweight view for a conversation that is no longer in a pane.
+
+    Past rows may be hundreds; this stays at one summary lookup per page and
+    never reads events or shells out to git.
+    """
+    summarized = summary is not None
+    close_verdict = (
+        (summary["close_verdict"] or CLOSE_KEEP).strip()
+        if summarized else ""
+    )
+    title = (
+        ((summary["title"] or "").strip() if summarized else "")
+        or (past.title or "").strip()
+        or _basename(past.cwd)
+        or past.key
+    )
+    what = (
+        (summary["what"] or "").strip() if summarized else ""
+    ) or title
+    story = (summary["story"] or "").strip() if summarized else ""
+    next_action = (summary["next_action"] or "").strip() if summarized else ""
+    badges = ["[inactive]"]
+    if summarized:
+        badges.append(CLOSE_LABELS.get(close_verdict, "[keep]"))
+    return {
+        "key": past.key,
+        "kind": past.kind,
+        "session_id": past.session_id,
+        "status": "inactive",
+        "active": False,
+        "inactive": True,
+        "name": (past.title or "").strip(),
+        "title": title,
+        "original_title": (past.title or "").strip() or title,
+        "project": _project(past.cwd, past.project),
+        "cwd": past.cwd or "",
+        "age": human_age(past.last_activity, now),
+        "last_activity": past.last_activity,
+        "why": "",
+        "what": what,
+        "story": story,
+        "close_verdict": close_verdict,
+        "close_reason": (
+            (summary["close_reason"] or "").strip() if summarized else ""
+        ),
+        "close_label": CLOSE_LABELS.get(close_verdict, ""),
+        "close_text": summaries.close_text(summary),
+        "last": {"label": "", "text": "", "age": ""},
+        "next_action": next_action,
+        "next_source": "summary" if next_action else None,
+        "git": {},
+        "git_label": "",
+        "badges": badges,
+        "checkpoint": False,
+        "summarized": summarized,
+        "analyzed": summarized,
+        "stale": False,
+        "recent": [],
+        "summary": {
+            "title": title,
+            "what": what,
+            "story": story,
+            "close_verdict": close_verdict,
+            "close_reason": (
+                (summary["close_reason"] or "").strip() if summarized else ""
+            ),
+            "next_action": next_action,
+            "stale": False,
+            "updated_at": int(summary["updated_at"] or 0) if summarized else 0,
+            "upto_event_id": (
+                int(summary["upto_event_id"] or 0) if summarized else 0
+            ),
+        },
+        "tmux_target": "",
+        "tmux_pane": "",
+        "transcript_kind": past.transcript_kind,
+        "transcript_path": past.transcript_path,
+        "item": {"id": past.key},
+    }
+
+
+def _stored_past(conn) -> list:
+    """Detached sessions PASE already knows about, as a discovery fallback."""
+    from .history import PastSession, is_pase_session
+
+    rows = conn.execute(
+        "SELECT * FROM sessions WHERE detached=1 "
+        "ORDER BY COALESCE(last_activity, last_seen, 0) DESC, key ASC"
+    ).fetchall()
+    out = []
+    for row in rows:
+        if is_pase_session(row["name"] or ""):
+            continue
+        out.append(PastSession(
+            kind=row["kind"],
+            session_id=row["session_id"],
+            title=row["name"] or "",
+            cwd=row["cwd"] or "",
+            last_activity=(
+                row["last_activity"] if row["last_activity"] is not None
+                else row["last_seen"]
+            ),
+            transcript_kind=row["transcript_kind"],
+            transcript_path=row["transcript_path"],
+        ))
+    return out
+
+
+def _history_page(rows: list, active_count: int, page: int,
+                  size: int, fill: bool = True) -> tuple[list, int, int, bool, bool]:
+    """Slice the past list into pages of *size*, active rows included in page 0.
+
+    With *fill* (the TUI default) page 0 completes ``size`` rows with live
+    sessions; every later page is a full ``size`` of older conversations. With
+    ``fill=False`` (``pase --history``) page 0 shows ``size`` past rows in
+    addition to the live ones. Active rows are always shown.
+    """
+    size = max(1, int(size or HISTORY_PAGE_SIZE))
+    total = len(rows)
+    if fill:
+        first = max(0, size - max(0, active_count))
+        pages = 1 + (max(0, total - first) + size - 1) // size
+        page = max(0, min(int(page or 0), pages - 1))
+        if page == 0:
+            start, limit = 0, first
+        else:
+            start = first + (page - 1) * size
+            limit = size
+    else:
+        pages = max(1, (total + size - 1) // size)
+        page = max(0, min(int(page or 0), pages - 1))
+        start, limit = page * size, size
+    page_rows = rows[start:start + limit]
+    return (
+        page_rows,
+        page,
+        pages,
+        start + limit < total,
+        page > 0,
+    )
+
+
 def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
-          git_ttl: float = 0.0) -> dict:
+          git_ttl: float = 0.0, past: list | None = None,
+          history_page: int = 0,
+          history_page_size: int = HISTORY_PAGE_SIZE,
+          history_fill: bool = True) -> dict:
     """The live list exactly as ``sessions-ls`` reports it.
 
     Discovery is authoritative (order, status, name, age). On failure, the DB's
     non-detached sessions are used so the view degrades instead of disappearing.
+
+    When *past* is given, a page of older conversations is appended after the
+    live rows. Their views are read-only and never shell out to git.
     """
     now = time.time() if now is None else now
     if git_cache is None:
@@ -567,12 +738,52 @@ def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
             + [v for v in views if v["status"] not in BLOCKED_STATUSES]
         )
 
-    return {
+    doc = {
         "generated_at": int(now),
         "source": source,
         "count": len(views),
         "sessions": views,
+        "active_count": len(views),
     }
+    if past is None:
+        return doc
+
+    # Adding sessions PASE tracked while they were live keeps history useful
+    # even when a transcript or an agent database was removed.
+    merged: dict[str, object] = {row.key: row for row in past}
+    try:
+        stored = _stored_past(conn)
+    except Exception:
+        stored = []
+    for row in stored:
+        merged.setdefault(row.key, row)
+    live_keys = {view["key"] for view in views}
+    rows = [row for key, row in merged.items() if key not in live_keys]
+    rows.sort(key=lambda row: (
+        -(float(row.last_activity or 0.0)), row.key
+    ))
+
+    page_rows, page, pages, has_older, has_newer = _history_page(
+        rows, len(views), history_page, history_page_size, fill=history_fill
+    )
+    try:
+        summaries = _past_summaries(conn, [row.key for row in page_rows])
+    except Exception:
+        summaries = {}
+    history_views = [
+        _past_view(row, summaries.get(row.key), now) for row in page_rows
+    ]
+    doc.update({
+        "sessions": views + history_views,
+        "count": len(views) + len(history_views),
+        "history_page": page,
+        "history_pages": pages,
+        "history_total": len(rows),
+        "history_page_size": max(1, int(history_page_size or HISTORY_PAGE_SIZE)),
+        "history_has_older": has_older,
+        "history_has_newer": has_newer,
+    })
+    return doc
 
 
 def find(conn, cfg, ref: str, now: float | None = None) -> dict | None:
@@ -632,12 +843,19 @@ def public_view(view: dict) -> dict:
 
 
 def views_json(views: dict) -> dict:
-    return {
+    out = {
         "generated_at": views["generated_at"],
         "source": views["source"],
         "count": views["count"],
         "sessions": [public_view(view) for view in views["sessions"]],
     }
+    for key in (
+        "active_count", "history_page", "history_pages", "history_total",
+        "history_page_size", "history_has_older", "history_has_newer",
+    ):
+        if key in views:
+            out[key] = views[key]
+    return out
 
 
 def _paragraph(text: str, width: int = 96) -> list[str]:
@@ -723,6 +941,50 @@ def render_session_show(
         )
     if view["tmux_pane"]:
         lines.append(f"  pane: {view['tmux_pane']}")
+    return "\n".join(lines)
+
+
+def render_past_session_show(view: dict) -> str:
+    """Detail for a session that is no longer stored or running.
+
+    The TUI can open the full detail of any past row, even one PASE never
+    ingested. When there is no cached summary the title is the whole story;
+    the useful action is to reopen the conversation in its agent.
+    """
+    lines = [
+        f"{view.get('key', '?')}  {view.get('kind', '?')}  "
+        f"{view.get('status', 'inactive')}  {view.get('age', '?')}"
+        f"  {view.get('project') or '-'}"
+    ]
+    if view.get("badges"):
+        lines[0] += "  " + " ".join(view["badges"])
+    lines.append(f"  {view.get('title') or '(untitled)'}")
+    lines.append("")
+    lines.append("What")
+    lines.extend(_paragraph(view.get("what") or view.get("title")))
+    lines.append("")
+    lines.append("Story")
+    if view.get("summarized"):
+        lines.extend(_paragraph(view.get("story")))
+    else:
+        lines.append("  (not summarized — this conversation was never ingested)")
+    lines.append("")
+    lines.append("Close")
+    lines.extend(_paragraph(
+        view.get("close_text") if view.get("summarized") else "unknown"
+    ))
+    lines.append("")
+    lines.append("Next")
+    lines.extend(_paragraph(
+        "Enter reopens this session in its agent; PASE closes."
+    ))
+    lines.append("")
+    lines.append("Session")
+    lines.append(f"  key: {view.get('key', '')}")
+    if view.get("cwd"):
+        lines.append(f"  cwd: {view['cwd']}")
+    if view.get("transcript_path"):
+        lines.append(f"  transcript: {view['transcript_path']}")
     return "\n".join(lines)
 
 

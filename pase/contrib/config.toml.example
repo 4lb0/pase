@@ -57,6 +57,9 @@ enabled = true
 # sessions_ls = "/Users/you/bin/sessions-ls"
 # claude_dir = "~/.claude/projects"
 # opencode_db = "~/.local/share/opencode/opencode.db"
+# Past-session pages in `pase tui` read these stores directly. PASE's own
+# summarizer sessions are ignored (archived title / first-prompt markers).
+# pi_dir = "~/.pi/agent/sessions"
 
 [sync]
 watch_interval = 120

@@ -56,6 +56,9 @@ ITEM_ACTIVE = "active"
 ITEM_DONE = "done"
 ITEM_DISMISSED = "dismissed"
 
+# Tag PASE's own summarizer sessions so every session list can ignore them.
+PASE_SESSION_TITLE = "pase summary"
+
 
 @dataclass
 class DiscoveredSession:

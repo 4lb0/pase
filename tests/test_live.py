@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from pase import checkpoint, cli, db, inbox, live, sessions_ls, tui
+from pase import checkpoint, cli, db, history, inbox, live, sessions_ls, tui
 from pase.models import DiscoveredSession, SnapshotData, SummaryData
 
 from helpers import FakeResponse, PaseTest
@@ -342,6 +342,34 @@ class LiveCliTest(LiveFixture):
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM work_items").fetchone()[0], 0
         )
+
+    def test_pase_history_flag_appends_past_sessions(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:active", name="Active",
+                         activity=now)
+        discovered = [self.discovered("claude:active", "awaiting", "Active",
+                                      activity=now)]
+        past = [
+            history.PastSession(
+                kind="opencode", session_id="ses_old", title="Old work",
+                cwd=str(self.tmp / "old"), last_activity=now - 3600,
+                transcript_kind="sqlite", transcript_path="/tmp/oc.db",
+            )
+        ]
+        with mock.patch("pase.sessions_ls.discover", return_value=discovered), \
+                mock.patch("pase.history.discover", return_value=past):
+            code, out, err = self.run_cli("--history", "2")
+            self.assertEqual(code, 0, err)
+            self.assertIn("Old work", out)
+            self.assertIn("[inactive]", out)
+
+            code, out, _ = self.run_cli("--json", "--history", "2")
+            payload = json.loads(out)
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["sessions"][1]["key"], "opencode:ses_old")
+        self.assertTrue(payload["sessions"][1]["inactive"])
+        self.assertEqual(payload["history_total"], 1)
 
     def test_returns_keeps_the_checkpoint_view_and_all(self):
         conn = self.connect()
@@ -812,3 +840,98 @@ class GitCacheTest(unittest.TestCase):
             live._cached_git(cache, "/repo", now=100.0)
             live._cached_git(cache, "/repo", now=101.0)
         self.assertEqual(collect.call_count, 2)
+
+
+class HistoryBuildTest(LiveFixture):
+    def past(self, count: int, now: int | None = None) -> list:
+        now = int(time.time()) if now is None else now
+        return [
+            history.PastSession(
+                kind="claude",
+                session_id=f"past-{index}",
+                title=f"Past work {index}",
+                cwd=str(self.tmp / "proj"),
+                last_activity=now - index * 60,
+                transcript_kind="jsonl",
+                transcript_path=f"/tmp/past-{index}.jsonl",
+            )
+            for index in range(count)
+        ]
+
+    def test_page_zero_completes_twenty_and_later_pages_are_twenty(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:live", status="awaiting",
+                         name="Live", activity=now)
+        discovered = [self.discovered("claude:live", "awaiting", "Live",
+                                      activity=now)]
+        rows = self.past(45, now=now - 3600)
+        with mock.patch("pase.sessions_ls.discover", return_value=discovered):
+            first = live.build(conn, self.cfg, now=now, past=rows)
+            second = live.build(conn, self.cfg, now=now, past=rows,
+                                history_page=1)
+            third = live.build(conn, self.cfg, now=now, past=rows,
+                               history_page=2)
+
+        self.assertEqual(first["active_count"], 1)
+        self.assertEqual(first["count"], 20)
+        self.assertEqual(first["history_total"], 45)
+        self.assertEqual(first["history_page"], 0)
+        self.assertEqual(first["sessions"][0]["key"], "claude:live")
+        self.assertFalse(first["sessions"][0]["inactive"])
+        self.assertTrue(first["sessions"][1]["inactive"])
+        self.assertEqual(first["sessions"][1]["badges"][0], "[inactive]")
+
+        self.assertEqual(second["history_page"], 1)
+        self.assertEqual(second["count"], 21)
+        self.assertEqual(second["sessions"][0]["key"], "claude:live")
+        self.assertEqual(second["sessions"][1]["title"], "Past work 19")
+        self.assertTrue(second["history_has_newer"])
+
+        self.assertEqual(third["history_page"], 2)
+        self.assertEqual(third["count"], 7)
+        self.assertFalse(third["history_has_older"])
+
+        unfilled = live.build(conn, self.cfg, now=now, past=rows,
+                              history_page_size=20, history_fill=False)
+        self.assertEqual(unfilled["count"], 21)
+        self.assertEqual(unfilled["sessions"][1]["title"], "Past work 0")
+
+    def test_db_detached_sessions_fill_history_when_discovery_lacks_them(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:old", status="awaiting", name="Old",
+                         activity=now - 100, detached=1)
+        with mock.patch("pase.sessions_ls.discover", return_value=[]):
+            doc = live.build(conn, self.cfg, now=now, past=[])
+        self.assertEqual(doc["history_total"], 1)
+        self.assertEqual(doc["sessions"][0]["key"], "claude:old")
+        self.assertTrue(doc["sessions"][0]["inactive"])
+
+    def test_past_rows_do_not_shell_out_to_git(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:live", status="awaiting",
+                         name="Live", activity=now)
+        discovered = [self.discovered("claude:live", "awaiting", "Live",
+                                      activity=now)]
+        rows = self.past(5, now=now - 100)
+        with mock.patch("pase.sessions_ls.discover", return_value=discovered), \
+                mock.patch("pase.live.gitinfo.collect",
+                           return_value={"available": False}) as collect:
+            live.build(conn, self.cfg, now=now, past=rows)
+        self.assertEqual(collect.call_count, 1)
+
+    def test_past_summary_is_used_without_reading_events(self):
+        conn = self.connect()
+        now = int(time.time())
+        row = self.past(1, now=now)[0]
+        self.save_summary(conn, row.key, 0, title="Stored title",
+                          verdict="safe_to_close")
+        with mock.patch("pase.sessions_ls.discover", return_value=[]):
+            doc = live.build(conn, self.cfg, now=now, past=[row])
+        view = doc["sessions"][0]
+        self.assertEqual(view["title"], "Stored title")
+        self.assertTrue(view["summarized"])
+        self.assertIn("[close]", view["badges"])
+        self.assertIn("[inactive]", view["badges"])

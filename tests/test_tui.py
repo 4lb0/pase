@@ -1570,5 +1570,144 @@ class NavigationTest(unittest.TestCase):
 
 
 
+class PastSessionOpenTest(unittest.TestCase):
+    def cfg(self):
+        return mock.Mock(opencode_bin="oc", pi_bin="pi", color=False)
+
+    def view(self, kind="opencode", inactive=True):
+        return {
+            "key": f"{kind}:s1", "kind": kind, "session_id": "s1",
+            "status": "inactive" if inactive else "awaiting",
+            "inactive": inactive, "active": not inactive,
+            "project": "pase", "title": "Old work", "name": "Old work",
+            "age": "2d", "badges": ["[inactive]"] if inactive else [],
+            "cwd": "/tmp/proj", "transcript_path": "/tmp/proj/t.jsonl",
+            "item": {"id": f"{kind}:s1"},
+            "tmux_pane": "%9", "tmux_target": "dev:9.0",
+        }
+
+    def test_open_commands_per_agent(self):
+        cfg = self.cfg()
+        self.assertEqual(
+            tui.session_open_command(self.view("opencode"), cfg),
+            ["oc", "--session", "s1"],
+        )
+        self.assertEqual(
+            tui.session_open_command(self.view("claude"), cfg),
+            ["claude", "--resume", "s1"],
+        )
+        self.assertEqual(
+            tui.session_open_command(self.view("pi"), cfg),
+            ["pi", "--session", "/tmp/proj/t.jsonl"],
+        )
+        unknown = self.view("other")
+        self.assertEqual(tui.session_open_command(unknown, cfg), [])
+
+    def test_perform_open_chdirs_and_execs(self):
+        calls = []
+        view = self.view("opencode")
+        view["cwd"] = os.getcwd()
+        self.assertTrue(tui.perform_open(
+            view, self.cfg(),
+            exec_fn=lambda binary, argv: calls.append((binary, argv)),
+            chdir_fn=lambda path: calls.append(("chdir", path)),
+        ))
+        self.assertEqual(calls, [
+            ("chdir", os.getcwd()),
+            ("oc", ["oc", "--session", "s1"]),
+        ])
+
+    def test_perform_open_failure_returns_false(self):
+        def broken(binary, argv):
+            raise OSError("missing")
+
+        self.assertFalse(tui.perform_open(
+            self.view("opencode"), self.cfg(), exec_fn=broken,
+            chdir_fn=lambda path: None,
+        ))
+
+    def app(self):
+        opened = []
+        jumps = []
+
+        def open_view(view):
+            opened.append(view["key"])
+            return True
+
+        app = tui.PaseTui(
+            None, self.cfg(), auto_analyze=False,
+            jump_fn=lambda view: jumps.append(view["key"]) or True,
+            open_fn=open_view,
+        )
+        app.live.set_views([self.view("claude", inactive=True),
+                            self.view("opencode", inactive=False)])
+        return app, opened, jumps
+
+    def test_enter_on_a_past_row_reopens_it_and_quits(self):
+        app, opened, jumps = self.app()
+        with mock.patch.object(app, "draw"):
+            app.handle("enter")
+        self.assertEqual(opened, ["claude:s1"])
+        self.assertEqual(jumps, [])
+        self.assertFalse(app.running)
+
+    def test_enter_on_an_active_row_still_jumps(self):
+        app, opened, jumps = self.app()
+        app.live.cursor = 1
+        with mock.patch.object(tui, "inside_tmux", return_value=True):
+            app.handle("enter")
+        self.assertEqual(opened, [])
+        self.assertEqual(jumps, ["opencode:s1"])
+        self.assertTrue(app.running)
+
+    def test_missing_reopen_command_keeps_the_tui_open(self):
+        app, opened, _ = self.app()
+        app.live.set_views([self.view("other")])
+        app.handle("enter")
+        self.assertEqual(opened, [])
+        self.assertTrue(app.running)
+        self.assertIn("no reopen command", app.state.message)
+
+
+class HistoryPaginationTest(unittest.TestCase):
+    def test_ctrl_b_and_ctrl_f_are_page_keys(self):
+        self.assertEqual(tui.parse_keys("\x02"), ["pgup"])
+        self.assertEqual(tui.parse_keys("\x06"), ["pgdown"])
+
+    def test_pages_move_without_wrapping(self):
+        state = tui.LiveState()
+        state.history_has_older = True
+        state.history_page = 0
+        self.assertTrue(state.older_page())
+        self.assertEqual(state.history_page, 1)
+        self.assertFalse(state.newer_page())
+        state.history_has_newer = True
+        self.assertTrue(state.newer_page())
+        self.assertEqual(state.history_page, 0)
+        self.assertFalse(state.newer_page())
+
+    def test_pgup_and_pgdown_change_the_history_page(self):
+        app = tui.PaseTui(None, mock.Mock(color=False),
+                          auto_analyze=False)
+        app.live.history_has_older = True
+        app.live.history_page = 0
+        app.live.refresh = mock.Mock(return_value=True)
+        app.handle("pgdown")
+        self.assertEqual(app.live.history_page, 1)
+        app.live.history_has_newer = True
+        app.handle("pgup")
+        self.assertEqual(app.live.history_page, 0)
+
+    def test_page_keys_are_a_noop_at_the_edges(self):
+        app = tui.PaseTui(None, mock.Mock(color=False),
+                          auto_analyze=False)
+        app.live.refresh = mock.Mock(return_value=True)
+        app.handle("pgdown")
+        self.assertEqual(app.live.history_page, 0)
+        self.assertIn("no older", app.state.message)
+        app.handle("pgup")
+        self.assertIn("newest", app.state.message)
+
+
 if __name__ == "__main__":
     unittest.main()

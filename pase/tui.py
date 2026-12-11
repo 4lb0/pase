@@ -12,6 +12,11 @@ The TUI is read-only with respect to work-item state. It can copy the
 continuation prompt, jump to or close a live tmux pane, and run a deterministic
 ``sync`` (never the LLM) on explicit request; ``done``/``dismiss``/``snooze``
 stay in the plain CLI.
+
+The first live page completes 20 rows with past conversations read from the
+agents' own stores (OpenCode, Claude Code and pi). Past rows are marked
+``[inactive]``; ``PgUp``/``PgDn`` page through 20 older ones, and ``Enter``
+reopens a past row in its agent and closes PASE.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ import time
 import tty
 import unicodedata
 
-from . import analysis, db, inbox, live, summaries, sync
+from . import analysis, db, history, inbox, live, summaries, sync
 
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
@@ -67,6 +72,7 @@ STATUS_COLORS = {
     "blocked": "\x1b[1;31m",
     "stale": "\x1b[2m",
     "legacy": "\x1b[2m",
+    "inactive": "\x1b[2m",
     "done": "\x1b[32m",
 }
 BADGE_COLORS = {
@@ -75,6 +81,7 @@ BADGE_COLORS = {
     "[legacy]": "\x1b[2m",
     "[analysis]": "\x1b[36m",
     "[stale]": "\x1b[2m",
+    "[inactive]": "\x1b[2m",
     "[checkpoint]": "\x1b[32m",
     "[close]": "\x1b[32m",
     "[keep]": "\x1b[33m",
@@ -104,6 +111,7 @@ STATUS_GLYPHS = {
     "question": "?",
     "approval": "!",
     "unknown": "?",
+    "inactive": "◇",
 }
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -671,8 +679,11 @@ def render_live_preview(view: dict | None, width: int, color: bool = False,
     close = str(_value(view, "close_text", "") or "") if summarized else "unknown"
     block("close", close, limit=2)
     next_action = str(_value(view, "next_action", "") or "")
+    inactive = bool(_value(view, "inactive", False))
     if not next_action:
-        if not summarized and status in ("question", "approval"):
+        if inactive:
+            next_action = "Enter reopens this session in its agent (PASE closes)"
+        elif not summarized and status in ("question", "approval"):
             next_action = "answer the pending question (Enter jumps)"
         elif not summarized:
             next_action = f"run `pase summarize --session {key}`"
@@ -777,6 +788,10 @@ def parse_keys(data: str) -> list[str]:
             keys.append("backspace")
         elif ch == "\x15":
             keys.append("clear")
+        elif ch == "\x02":
+            keys.append("pgup")
+        elif ch == "\x06":
+            keys.append("pgdown")
         elif ch == "\t":
             keys.append("tab")
         else:
@@ -1028,23 +1043,62 @@ class LiveState(TuiState):
         # explicitly refreshes (R clears this).
         self.git_cache: dict = {}
         self.git_ttl = 10.0
+        self.history = history.HistoryIndex()
+        self.history_page = 0
+        self.history_pages = 1
+        self.history_total = 0
+        self.history_has_older = False
+        self.history_has_newer = False
+        self.history_page_size = live.HISTORY_PAGE_SIZE
 
     def refresh(self, conn, cfg, now: float | None = None) -> bool:
         keep = self.selected_id()
+        now = time.time() if now is None else now
+        try:
+            past = self.history.sessions(cfg, now=now)
+        except Exception:
+            # Past history is a bonus: a broken store must not hide live rows.
+            past = []
         try:
             doc = live.build(
-                conn, cfg,
-                now=time.time() if now is None else now,
+                conn, cfg, now=now,
                 git_cache=self.git_cache,
                 git_ttl=self.git_ttl,
+                past=past,
+                history_page=self.history_page,
+                history_page_size=self.history_page_size,
             )
         except Exception as exc:  # a broken discovery must not kill the screen
             self.message = f"live refresh failed: {exc}"
             return False
         self.all_views = list(doc.get("sessions") or [])
         self.source = str(doc.get("source") or "")
+        self.history_page = int(doc.get("history_page") or 0)
+        self.history_pages = max(1, int(doc.get("history_pages") or 1))
+        self.history_total = int(doc.get("history_total") or 0)
+        self.history_has_older = bool(doc.get("history_has_older", False))
+        self.history_has_newer = bool(doc.get("history_has_newer", False))
         self._apply(self.query, keep)
         self.clear_cache()
+        return True
+
+    def clear_history(self) -> None:
+        self.history.clear()
+
+    def older_page(self) -> bool:
+        """Load the next page of past conversations (older)."""
+        if not self.history_has_older:
+            return False
+        self.history_page += 1
+        self.cursor = 0
+        return True
+
+    def newer_page(self) -> bool:
+        """Go back to the previous page (newer conversations)."""
+        if self.history_page <= 0 or not self.history_has_newer:
+            return False
+        self.history_page -= 1
+        self.cursor = 0
         return True
 
     def preview(self, view: dict | None, width: int, color: bool,
@@ -1065,10 +1119,18 @@ class LiveState(TuiState):
             return self.detail_cache[cache_key]
         try:
             session = db.resolve_session(conn, item_id)
-            if session is None:
-                text = f"no such session: {item_id}"
-            else:
+            if session is not None:
                 text = live.render_session_show(conn, cfg, session)
+            else:
+                view = next(
+                    (row for row in self.all_views
+                     if _view_id(row) == item_id),
+                    None,
+                )
+                if view is not None and _value(view, "inactive", False):
+                    text = live.render_past_session_show(view)
+                else:
+                    text = f"no such session: {item_id}"
         except Exception as exc:
             text = f"session render failed: {exc}"
             self.message = f"render failed: {exc}"
@@ -1251,6 +1313,50 @@ def perform_jump(view: dict, run=None) -> bool:
     return True
 
 
+def session_open_command(view: dict, cfg=None) -> list[str]:
+    """The agent command that reopens one past session in its own TUI."""
+    kind = str(_value(view, "kind", "") or "").strip().lower()
+    session_id = str(_value(view, "session_id", "") or "").strip()
+    if not kind or not session_id:
+        return []
+    if kind == "opencode":
+        binary = str(
+            getattr(cfg, "opencode_bin", "") or "opencode"
+        ).strip() or "opencode"
+        return [binary, "--session", session_id]
+    if kind == "claude":
+        return ["claude", "--resume", session_id]
+    if kind == "pi":
+        binary = str(getattr(cfg, "pi_bin", "") or "pi").strip() or "pi"
+        target = str(
+            _value(view, "transcript_path", "") or session_id
+        ).strip()
+        return [binary, "--session", target]
+    return []
+
+
+def perform_open(view: dict, cfg=None, exec_fn=None, chdir_fn=None) -> bool:
+    """Replace PASE with the agent, reopening *view*'s session.
+
+    On success this never returns: the process is replaced, so the TUI is gone
+    and the agent owns the terminal. ``False`` means the command could not be
+    started and the caller must restore the screen.
+    """
+    command = session_open_command(view, cfg)
+    if not command:
+        return False
+    exec_fn = exec_fn or os.execvp
+    chdir_fn = chdir_fn or os.chdir
+    cwd = str(_value(view, "cwd", "") or "").strip()
+    try:
+        if cwd and os.path.isdir(cwd):
+            chdir_fn(cwd)
+        exec_fn(command[0], command)
+    except OSError:
+        return False
+    return True
+
+
 CLOSE_CONFIRM_SECONDS = 5.0
 
 
@@ -1303,7 +1409,10 @@ HELP_LINES = (
     "  g / G          first / last item",
     "  1-9, 0         jump to the first ten visible rows",
     "  /              filter (terms are ANDed, accents ignored)",
-    "  Enter          live/detail: jump to the tmux pane (PASE stays open)",
+    "  PgUp / PgDn    live: previous / next page of 20 past sessions",
+    "  [ / ]          same as PgUp / PgDn (Ctrl-B / Ctrl-F work too)",
+    "  Enter          live: jump to the tmux pane (PASE stays open)",
+    "                 past row (◇): reopen it and close PASE",
     "                 returns list: resume briefing",
     "  → / l          live/returns list: open the full detail",
     "  ← / h          detail/resume: back to the list",
@@ -1319,6 +1428,7 @@ HELP_LINES = (
     "  q / Esc        quit",
     "",
     "Live glyphs (sl): ⠋ working   ○ awaiting   ? question   ! approval",
+    "Past rows: ◇ inactive (not running in a pane) · [inactive] badge",
     "Returns glyphs: ● next action   ! blocked   ○ stale   ? legacy   ✓ done",
     "Live sessions without a summary are summarized in the background at start.",
     "Summaries use the conversation only (no tools, commands, files or git).",
@@ -1331,7 +1441,7 @@ class PaseTui:
     def __init__(self, conn, cfg, state: TuiState | None = None,
                  tick: float = 0.25, analyzer=None, jump_fn=None,
                  auto_analyze: bool | None = None, summarizer=None,
-                 close_fn=None) -> None:
+                 close_fn=None, open_fn=None) -> None:
         self.conn = conn
         self.cfg = cfg
         # `state` stays the checkpoint return view for compatibility; the live
@@ -1348,6 +1458,7 @@ class PaseTui:
         self.summarizer = summarizer or analyzer
         self.jump_fn = jump_fn or perform_jump
         self.close_fn = close_fn or perform_close
+        self.open_fn = open_fn or (lambda view: perform_open(view, cfg))
         self.auto_analyze = auto_analyze
         self.worker: live.SummaryWorker | None = None
         self.pending_close: tuple[str, float] | None = None
@@ -1523,6 +1634,65 @@ class PaseTui:
         if not ok:
             self._set_message("tmux jump failed")
 
+    # -- opening a past session ----------------------------------------
+    def open_or_jump_selected(self) -> bool:
+        """Enter on a live row: jump. Enter on a past row: reopen and quit."""
+        view = self.live.selected_view()
+        if view is None:
+            self._set_message("nothing selected")
+            return False
+        if _value(view, "inactive", False):
+            return self.open_selected()
+        return self.jump_selected()
+
+    def open_selected(self) -> bool:
+        """Reopen the selected past session, replacing PASE with its agent."""
+        if self.tab != "live":
+            self._set_message("opening a past session is available on the live tab")
+            return False
+        view = self.live.selected_view()
+        if view is None:
+            self._set_message("nothing selected")
+            return False
+        key = str(_value(view, "key", "") or _view_id(view) or "session")
+        if not session_open_command(view, self.cfg):
+            self._set_message(f"no reopen command for {key}")
+            return False
+        self._set_message(f"opening {key}…")
+        self.draw()
+        self.running = False
+        return self._open(view)
+
+    def _open(self, view: dict) -> bool:
+        """Step out of the alternate screen and exec the agent."""
+        self.terminal.leave()
+        key = str(_value(view, "key", "") or _view_id(view) or "session")
+        previous_cwd = None
+        try:
+            previous_cwd = os.getcwd()
+        except OSError:
+            pass
+        try:
+            ok = self.open_fn(view)
+        except Exception as exc:
+            self._set_message(f"could not open {key}: {exc}")
+            ok = False
+        if not ok:
+            if previous_cwd is not None:
+                try:
+                    os.chdir(previous_cwd)
+                except OSError:
+                    pass
+            try:
+                self.terminal.enter()
+            except TTYError:
+                self.running = False
+                return False
+            self.running = True
+            self._set_message(f"could not open {key}")
+            return False
+        return True
+
     # -- closing a session ---------------------------------------------
     def close_selected(self) -> bool:
         """Close the selected live session's tmux pane, with a D/D confirm."""
@@ -1683,9 +1853,19 @@ class PaseTui:
         elif key == "end" or key == "G":
             state.bottom()
         elif key == "pgup":
-            state.move(-10)
+            if self.tab == "live":
+                self._history_page(-1)
+            else:
+                state.move(-10)
         elif key == "pgdown":
-            state.move(10)
+            if self.tab == "live":
+                self._history_page(1)
+            else:
+                state.move(10)
+        elif key == "[" and self.tab == "live":
+            self._history_page(-1)
+        elif key == "]" and self.tab == "live":
+            self._history_page(1)
         elif len(key) == 1 and key.isdigit():
             state.jump(9 if key == "0" else int(key) - 1)
         elif key in ("right", "l"):
@@ -1696,12 +1876,17 @@ class PaseTui:
             # On the live tab there is nothing to the left: no-op.
         elif key == "enter":
             if self.tab == "live":
-                self.jump_selected()
+                self.open_or_jump_selected()
             else:
                 state.open_resume(self.conn, self.cfg)
         elif key == "r":
             if self.tab == "live":
-                self.summarize_selected()
+                if _value(state.selected_view(), "inactive", False):
+                    self._set_message(
+                        "past session · Enter reopens it in its agent"
+                    )
+                else:
+                    self.summarize_selected()
             else:
                 state.open_detail(self.conn, self.cfg)
         elif key == "D":
@@ -1716,6 +1901,28 @@ class PaseTui:
             self.refresh_all(clear_cache=True)
         elif key == "S":
             self.sync_now()
+
+    def _history_page(self, delta: int) -> bool:
+        """Move one page of past sessions back (-1) or forward (1)."""
+        moved = (
+            self.live.newer_page() if delta < 0 else self.live.older_page()
+        )
+        if not moved:
+            if delta > 0:
+                self._set_message("no older sessions")
+            else:
+                self._set_message("already at the newest sessions")
+            return False
+        self.live.clear_cache()
+        ok = self.live.refresh(self.conn, self.cfg)
+        self._last_live_refresh = time.monotonic()
+        if not ok:
+            return False
+        self._set_message(
+            f"history page {self.live.history_page + 1}/"
+            f"{self.live.history_pages}"
+        )
+        return True
 
     def _handle_filter(self, key: str) -> None:
         state = self.active_state()
@@ -1746,7 +1953,10 @@ class PaseTui:
         elif key in ("esc", "backspace", "left", "h"):
             state.back_to_list()
         elif key == "enter":
-            self.jump_selected()
+            if self.tab == "live":
+                self.open_or_jump_selected()
+            else:
+                self.jump_selected()
         elif key == "D":
             self.close_selected()
         elif key == "right":
@@ -1772,7 +1982,10 @@ class PaseTui:
                 self.refresh(clear_cache=True)
         elif key == "r" and self.tab == "live" and pause_key is None:
             # Re-summarize from the live detail, keeping the detail open.
-            self.summarize_selected()
+            if _value(state.selected_view(), "inactive", False):
+                self._set_message("past session · Enter reopens it in its agent")
+            else:
+                self.summarize_selected()
         elif pause_key is not None and key == pause_key:
             if alternate == "detail":
                 state.open_detail(self.conn, self.cfg)
@@ -1809,6 +2022,7 @@ class PaseTui:
         if clear_cache:
             self.live.clear_cache()
             self.live.git_cache.clear()
+            self.live.clear_history()
             self.state.clear_cache()
         ok_live = self._refresh_state(self.live)
         ok_returns = self._refresh_state(self.state)
@@ -1951,7 +2165,11 @@ class PaseTui:
         if self.tab == "live":
             state = self.live
             count = len(state.views)
-            total = len(state.all_views)
+            active = sum(
+                1 for view in state.views
+                if not _value(view, "inactive", False)
+            )
+            past = count - active
             working = sum(
                 1 for view in state.views
                 if _value(view, "status", "") == "working"
@@ -1962,9 +2180,15 @@ class PaseTui:
             )
             bits = ["live"]
             if state.query:
-                bits.append(f"{count}/{total} sessions")
+                bits.append(f"{count}/{len(state.all_views)} sessions")
             else:
-                bits.append(f"{count} session" + ("" if count == 1 else "s"))
+                bits.append(f"{active} live")
+                if past:
+                    bits.append(f"{past} past")
+            if state.history_total:
+                bits.append(
+                    f"p{state.history_page + 1}/{state.history_pages}"
+                )
             if working:
                 bits.append(f"{working} working")
             if awaiting:
@@ -2040,6 +2264,8 @@ class PaseTui:
         """(summarized, eligible) live sessions, excluding blocked prompts."""
         total = done = 0
         for view in self.live.all_views:
+            if _value(view, "inactive", False):
+                continue
             if str(_value(view, "status", "")) in ("question", "approval"):
                 continue
             total += 1

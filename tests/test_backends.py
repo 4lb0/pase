@@ -190,6 +190,16 @@ class OpenCodeBackendTest(PaseTest):
         )
         self.assertEqual(content, '{"why_goal":"x"}')
 
+    def test_command_is_archived_and_tagged_for_session_lists(self):
+        args_file = self.tmp / "args.json"
+        self.fake_binary(stdout=self.jsonl('{"why_goal":"x"}'),
+                         args_file=args_file)
+        analysis._chat(self.cfg, [{"role": "user", "content": "hi"}])
+        args = json.loads(args_file.read_text())
+        self.assertEqual(args[0], "run")
+        self.assertIn("--archived", args)
+        self.assertEqual(args[args.index("--title") + 1], "pase summary")
+
     def test_step_finish_tokens_are_counted(self):
         analysis.USAGE.reset()
         lines = [
@@ -374,6 +384,7 @@ class PiBackendTest(PaseTest):
         self.assertIn("--no-tools", args)
         self.assertIn("--no-mcp", args)
         self.assertIn("--no-context-files", args)
+        self.assertEqual(args[args.index("--name") + 1], "pase summary")
         self.assertEqual(args[args.index("--model") + 1],
                          self.cfg.llm_model)
         prompt = args[-1]

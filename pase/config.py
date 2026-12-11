@@ -107,6 +107,7 @@ class Config:
     sessions_ls: str | None = None
     claude_dir: str = "~/.claude/projects"
     opencode_db: str = "~/.local/share/opencode/opencode.db"
+    pi_dir: str = "~/.pi/agent/sessions"
 
     # Behaviour
     watch_interval: int = 120
@@ -281,6 +282,7 @@ def load_config(path: str | Path | None = None) -> Config:
                          if discovery.get("sessions_ls") else None),
             claude_dir=str(discovery.get("claude_dir", Config.claude_dir)),
             opencode_db=str(discovery.get("opencode_db", Config.opencode_db)),
+            pi_dir=str(discovery.get("pi_dir", Config.pi_dir)),
             watch_interval=int(sync.get("watch_interval", Config.watch_interval)),
             sync_analyze_on_invocation=bool(
                 sync.get("analyze_on_invocation", Config.sync_analyze_on_invocation)
@@ -340,6 +342,8 @@ def load_config(path: str | Path | None = None) -> Config:
         cfg.claude_dir = os.environ["PASE_CLAUDE_DIR"]
     if os.environ.get("PASE_OPENCODE_DB"):
         cfg.opencode_db = os.environ["PASE_OPENCODE_DB"]
+    if os.environ.get("PASE_PI_DIR"):
+        cfg.pi_dir = os.environ["PASE_PI_DIR"]
     if os.environ.get("PASE_WATCH_INTERVAL"):
         value = _env_int("PASE_WATCH_INTERVAL")
         if value is not None:

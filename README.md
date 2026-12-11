@@ -85,6 +85,8 @@ PASE_DB=/tmp/pase-dev.db python3 -m pase sync
 pase checkpoint "<next action>" [--why TEXT] [--done TEXT] [--remaining TEXT]
                                 [--blocked] [--session REF] [--project PATH]
 pase                       # live expanded list: exactly the sessions sl shows
+pase --history             # live + the 20 most recent past conversations
+pase --history 40          # live + the 40 most recent past conversations
 pase --json                # the same live list as JSON
 pase show <session-or-id>  # full summary (What/Story/Close/Next) or work item
 pase returns               # checkpoint return view: at most five items
@@ -216,6 +218,15 @@ It runs a fast deterministic sync once on entry so a session just discovered by
 pass.
 
 It opens on the **live** tab (the same sessions as `sl`), with a preview pane.
+The first page completes **20 rows**: every live session first, then the most
+recent past conversations (OpenCode, Claude Code and pi stores) until 20. Past
+rows carry a `◇` glyph and an `[inactive]` badge; they are conversations that
+are no longer attached to a tmux pane. `PgUp`/`PgDn` (or `[`/`]`, or
+`Ctrl-B`/`Ctrl-F`) page through 20 older conversations at a time; `↑`/`↓` and
+`j`/`k` stay one-row cursor movement. `Enter` on a past row reopens that
+conversation in its own agent (the same cwd) and closes PASE: inside tmux it
+replaces PASE in its pane, outside tmux it takes over the terminal. Past
+sessions are not summarized automatically.
 `Tab` or `v` switches to **returns** (the checkpoint list); the same key comes
 back. The live tab re-reads `sessions-ls` once per second, like the `sl` picker,
 so status, name, age and pinned order move without pressing `R`. That tick
@@ -224,7 +235,7 @@ never regenerates a summary: summaries change only through the batch worker,
 tick cheap; `R` clears it and recollects everything. The layout is:
 
 ```
-pase   live · 2 sessions · 1 working · 1 awaiting                                  updated 12:03:04
+pase   live · 2 live · 15 past · p1/31 · 1 working · 1 awaiting                    updated 12:03:04
 ────────────────────────────────────────────────────────────────────
  1 ❯ ○ awaiting  claude   2m  izar     Landing page deploy       [keep]
  2   ⠋ working   opencode 3m  release  Write the release notes   [unsummarized]
@@ -244,7 +255,8 @@ pase   live · 2 sessions · 1 working · 1 awaiting                            
 ```
 
 Live glyphs follow `sl`: `⠋` working, `○` awaiting, `?` question, `!`
-approval. The returns tab keeps PASE glyphs: `●` active with a next action,
+approval. Past conversations use `◇` and the `[inactive]` badge. The returns
+tab keeps PASE glyphs: `●` active with a next action,
 `!` blocked/needs a decision, `○` stale (>3 days since the checkpoint), `?`
 no checkpoint/legacy, `✓` done. Narrow terminals drop badge/age columns first
 and then the preview; rows never wrap and the last terminal column is never
@@ -292,8 +304,9 @@ open with a status message.
 | `↑`/`↓`, `j`/`k` | move the cursor |
 | `g` / `G` | first / last row |
 | `1`-`9`, `0` | jump to the first ten visible rows |
+| `PgUp`/`PgDn`, `[`/`]`, `Ctrl-B`/`Ctrl-F` | live: previous / next page of 20 past conversations |
 | `/` | filter: terms are ANDed and matched against key/kind/name/project/why/last/next/status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
-| `Enter` | live list/detail: jump to the tmux pane · returns list: open the resume briefing |
+| `Enter` | live active row: jump to the tmux pane · live past row (`◇`): reopen the conversation and close PASE · returns list: open the resume briefing |
 | `→` / `l` | live/returns list: open the full detail |
 | `←` / `h` | detail/resume: back to the list · live list: no-op · returns list: switch to live |
 | `Esc` / `Backspace` | same as `←` in detail/resume (in the list, `Esc` quits) |
@@ -525,8 +538,8 @@ and only points at the hint while live sessions are still `[unsummarized]`.
 | --- | --- | --- | --- |
 | `ollama` (default) | `POST {base_url}/chat/completions` | `gemma3:1b` | `[llm] api_key` / `PASE_LLM_API_KEY` (optional) |
 | `deepseek` | `POST https://api.deepseek.com/chat/completions` | `deepseek-flash` (or `deepseek-v4-pro`) | `[llm] api_key` or `DEEPSEEK_API_KEY` |
-| `opencode` | `opencode run --format json --archived --model …` | `opencode-go/deepseek-v4.1-flash` | OpenCode's own stored auth |
-| `pi` | `pi -p --mode json --no-session --no-tools --model …` | `opencode-go/deepseek-v4.1-flash` | pi's own stored auth |
+| `opencode` | `opencode run --format json --archived --title pase summary --model …` | `opencode-go/deepseek-v4.1-flash` | OpenCode's own stored auth |
+| `pi` | `pi -p --mode json --no-session --name pase summary --no-tools --model …` | `opencode-go/deepseek-v4.1-flash` | pi's own stored auth |
 
 `PASE_LLM_BACKEND`, `PASE_LLM_MODEL`, `PASE_LLM_BASE_URL` and
 `PASE_LLM_API_KEY` override the file. `pase summarize --backend/--model`
@@ -543,22 +556,25 @@ and only points at the hint while live sessions are still `[unsummarized]`.
   sends one-line tool summaries and a compact git summary; `pase summarize`
   never does. Both go to `api.deepseek.com` when that backend is selected.
 - **opencode** shells out, no SDK: `opencode run --format json --archived
-  --model <model> <prompt>` with no shell, a timeout and `stdin` closed. The
-  prompt is prefixed with `Do not use tools. Return only the requested JSON.`
-  and the answer is the concatenation of the JSONL `text` parts. Other models
-  that work on this machine: `deepseek/deepseek-v4-pro` (uses OpenCode's stored
-  DeepSeek auth) and `opencode/deepseek-v4.1-flash`. Set `[llm] opencode_bin`
-  if the binary is not on `PATH`. PASE never reads OpenCode's auth files or DB;
-  **each run creates an archived OpenCode session** as a side effect (archived
-  so it stays out of the session lists, though it still syncs to the mobile app).
-- **pi** shells out the same way: `pi -p --mode json --no-session --no-tools
-  --no-mcp --no-skills --no-prompt-templates --no-context-files --model <model>
-  <prompt>`. `--no-session` makes the run **ephemeral**: nothing is written to
-  pi's session store, so PASE summaries never appear in the desktop or mobile
-  session lists and no project files (`AGENTS.md`, skills, MCP servers, tools)
-  leak into the prompt. Set `[llm] pi_bin` if the binary is not on `PATH`.
-  When `[llm] backend = "opencode"` and `pi` is installed, PASE uses `pi`
-  instead (this is the default; `prefer_pi = false` keeps OpenCode).
+  --title "pase summary" --model <model> <prompt>` with no shell, a timeout and
+  `stdin` closed. The prompt is prefixed with `Do not use tools. Return only
+  the requested JSON.` and the answer is the concatenation of the JSONL `text`
+  parts. Other models that work on this machine: `deepseek/deepseek-v4-pro`
+  (uses OpenCode's stored DeepSeek auth) and `opencode/deepseek-v4.1-flash`.
+  Set `[llm] opencode_bin` if the binary is not on `PATH`. PASE never reads
+  OpenCode's auth files or DB; **each run creates an archived OpenCode session**
+  as a side effect. The explicit title plus the archived flag keep it out of
+  PASE's and `sessions-ls`'s lists; older untagged runs are recognized by their
+  first prompt too.
+- **pi** shells out the same way: `pi -p --mode json --no-session --name "pase
+  summary" --no-tools --no-mcp --no-skills --no-prompt-templates
+  --no-context-files --model <model> <prompt>`. `--no-session` makes the run
+  **ephemeral**: nothing is written to pi's session store, so PASE summaries
+  never appear in the desktop or mobile session lists and no project files
+  (`AGENTS.md`, skills, MCP servers, tools) leak into the prompt. Set
+  `[llm] pi_bin` if the binary is not on `PATH`. When `[llm] backend =
+  "opencode"` and `pi` is installed, PASE uses `pi` instead (this is the
+  default; `prefer_pi = false` keeps OpenCode).
 
 If `[llm] enabled = false` (or `PASE_NO_LLM=1`), `pase summarize` fails clearly
 without calling anything and sync keeps writing deterministic snapshots. The
@@ -672,6 +688,12 @@ Environment overrides (win over the file): `PASE_LLM_BACKEND`,
 The live tab's automatic summaries are configured in their own table:
 
 ```toml
+[discovery]
+sessions_ls = "/path/to/sessions-ls"   # optional; PATH lookup is the fallback
+claude_dir = "~/.claude/projects"
+opencode_db = "~/.local/share/opencode/opencode.db"
+pi_dir = "~/.pi/agent/sessions"          # past-session discovery only
+
 [live]
 auto_analyze = true          # summarize pending live sessions while the TUI is open
 summary_batch = 5            # oldest-first sessions per open (TUI or summarize)
@@ -694,9 +716,12 @@ safe to overlap thanks to the lock (a second run exits immediately).
 
 ## Limitations
 
-- `sessions-ls` only reports sessions in **live tmux panes**. PASE keeps its own
-  tracked sessions after panes close (detached), but it cannot discover a
-  session that was never seen while alive.
+- `sessions-ls` only reports sessions in **live tmux panes**. The TUI's past
+  pages read OpenCode's SQLite index, Claude Code's project transcripts and
+  pi's session files to show conversations that already ended; they are
+  metadata only and are not ingested or auto-summarized. A store PASE cannot
+  read (for example legacy OpenCode `message`/`part` sessions) stays out of the
+  past list.
 - Legacy OpenCode (`message`/`part` tables) is skipped by design; those sessions
   are marked unavailable rather than parsed.
 - No subagent transcript stitching: a subagent's transcript is not merged into

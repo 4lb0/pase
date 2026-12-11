@@ -5,6 +5,13 @@ PASE is the **reading layer on top of exactly that list**. It must not invent a
 parallel list, and it must not hide live sessions because they have no
 checkpoint.
 
+The interactive view adds one deliberate extension: after the live rows it
+completes a page of 20 with **past conversations** read from the agents' own
+stores (OpenCode SQLite, Claude Code JSONL, pi JSONL). Those rows carry
+`[inactive]` and a different glyph, are never auto-summarized, and `Enter`
+reopens one in its agent and closes PASE. The plain `pase` output stays exactly
+the live list unless `--history` is passed.
+
 ## Default `pase`
 
 1. Get the live list from `sessions-ls --json` (same sessions, same order and

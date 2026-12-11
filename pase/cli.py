@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 
-from . import analysis, checkpoint, db, inbox, live, summaries, sync
+from . import analysis, checkpoint, db, history, inbox, live, summaries, sync
 from .config import ConfigError, load_config, override_backend
 from .models import ITEM_ACTIVE, ITEM_DISMISSED, ITEM_DONE
 
@@ -46,6 +46,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "view including legacy/analysis items")
     parser.add_argument("--json", action="store_true",
                         help="print the live expanded list as JSON")
+    parser.add_argument(
+        "--history", nargs="?", const=20, type=int, default=None,
+        metavar="N",
+        help="also show the N most recent past sessions (default 20)",
+    )
     parser.add_argument("--version", action="version", version="pase 0.1.0")
     sub = parser.add_subparsers(dest="command", metavar="command")
 
@@ -280,7 +285,19 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if command == "live":
-            views = live.build(conn, cfg)
+            history_limit = getattr(args, "history", None)
+            if history_limit is not None:
+                try:
+                    past = history.discover(cfg)
+                except Exception:
+                    past = []
+                views = live.build(
+                    conn, cfg, past=past, history_page=0,
+                    history_page_size=max(1, int(history_limit)),
+                    history_fill=False,
+                )
+            else:
+                views = live.build(conn, cfg)
             if getattr(args, "json", False):
                 print(json.dumps(
                     live.views_json(views), indent=2, ensure_ascii=False,

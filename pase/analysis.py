@@ -20,6 +20,7 @@ from .config import BACKEND_DEFAULTS, resolve_api_key
 from .models import (
     CLASSIFICATIONS,
     DEFAULT_CLASSIFICATION,
+    PASE_SESSION_TITLE,
     SOURCE_DETERMINISTIC,
     SOURCE_LLM,
     SnapshotData,
@@ -811,7 +812,10 @@ def _chat_opencode(cfg, messages: list[dict], json_mode: bool = True) -> str:
         for message in messages if message.get("content")
     )
     binary = (getattr(cfg, "opencode_bin", "") or "opencode").strip() or "opencode"
-    command = [binary, "run", "--format", "json", "--archived"]
+    command = [
+        binary, "run", "--format", "json", "--archived",
+        "--title", PASE_SESSION_TITLE,
+    ]
     model = (getattr(cfg, "llm_model", "") or "").strip()
     if model:
         command.extend(["--model", model])
@@ -880,6 +884,7 @@ def _chat_pi(cfg, messages: list[dict], json_mode: bool = True) -> str:
     command = [
         binary, "-p", "--mode", "json", "--no-session", "--no-tools", "--no-mcp",
         "--no-skills", "--no-prompt-templates", "--no-context-files",
+        "--name", PASE_SESSION_TITLE,
     ]
     if model:
         command.extend(["--model", model])

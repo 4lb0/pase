@@ -110,6 +110,10 @@ def _parse_one(raw: dict, cfg: Config) -> DiscoveredSession | None:
     cwd = str(raw.get("cwd") or raw.get("path") or "").strip()
     status = str(raw.get("status") or "unknown").strip() or "unknown"
     name = str(raw.get("name") or "").strip()
+    # PASE's own summarizer runs are tagged; never surface them as live work.
+    normalized = " ".join(name.casefold().split())
+    if normalized == "pase summary" or normalized.startswith("pase summary "):
+        return None
 
     tmux = raw.get("tmux") if isinstance(raw.get("tmux"), dict) else {}
     target = str(tmux.get("target") or "").strip()
