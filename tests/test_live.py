@@ -925,6 +925,102 @@ class HistoryBuildTest(LiveFixture):
             live.build(conn, self.cfg, now=now, past=rows)
         self.assertEqual(collect.call_count, 1)
 
+    def test_query_filters_across_all_history_pages(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:live", status="awaiting",
+                         name="Live", activity=now)
+        discovered = [self.discovered("claude:live", "awaiting", "Live",
+                                      activity=now)]
+        rows = self.past(45, now=now - 3600)
+        with mock.patch("pase.sessions_ls.discover", return_value=discovered):
+            unfiltered = live.build(conn, self.cfg, now=now, past=rows)
+            filtered = live.build(conn, self.cfg, now=now, past=rows,
+                                  query="Past work 40")
+
+        # The match lives on the third unfiltered page.
+        self.assertNotIn(
+            "Past work 40",
+            [view["title"] for view in unfiltered["sessions"]],
+        )
+        self.assertEqual(filtered["count"], 1)
+        self.assertEqual(filtered["sessions"][0]["title"], "Past work 40")
+        self.assertTrue(filtered["sessions"][0]["inactive"])
+        self.assertEqual(filtered["history_page"], 0)
+        self.assertEqual(filtered["history_pages"], 1)
+        self.assertEqual(filtered["history_matches"], 1)
+        self.assertEqual(filtered["history_total"], 45)
+        self.assertEqual(filtered["active_matches"], 0)
+        self.assertEqual(filtered["active_count"], 1)
+
+    def test_query_matches_live_rows_and_pages_the_matches(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:live", status="awaiting",
+                         name="Work live", activity=now)
+        discovered = [self.discovered("claude:live", "awaiting", "Work live",
+                                      activity=now)]
+        rows = self.past(45, now=now - 3600)
+        with mock.patch("pase.sessions_ls.discover", return_value=discovered):
+            first = live.build(conn, self.cfg, now=now, past=rows,
+                               query="work")
+            second = live.build(conn, self.cfg, now=now, past=rows,
+                                query="work", history_page=1)
+        self.assertEqual(first["count"], 20)
+        self.assertEqual(first["sessions"][0]["key"], "claude:live")
+        self.assertEqual(first["active_matches"], 1)
+        self.assertEqual(first["history_matches"], 45)
+        self.assertEqual(first["history_total"], 45)
+        self.assertEqual(second["count"], 20)
+        self.assertTrue(second["sessions"][0]["inactive"])
+        self.assertNotIn(
+            "claude:live", [view["key"] for view in second["sessions"]]
+        )
+
+    def test_query_matches_stored_summary_text(self):
+        conn = self.connect()
+        now = int(time.time())
+        rows = self.past(30, now=now - 3600)
+        self.save_summary(conn, rows[25].key, 0, title="Hidden needle")
+        with mock.patch("pase.sessions_ls.discover", return_value=[]):
+            doc = live.build(conn, self.cfg, now=now, past=rows,
+                             query="needle")
+        self.assertEqual([view["title"] for view in doc["sessions"]],
+                         ["Hidden needle"])
+
+    def test_live_state_filters_all_pages_without_rediscovery(self):
+        conn = self.connect()
+        now = int(time.time())
+        self.add_session(conn, "claude:live", status="awaiting",
+                         name="Work live", activity=now)
+        discovered = [self.discovered("claude:live", "awaiting", "Work live",
+                                      activity=now)]
+        rows = self.past(45, now=now - 3600)
+        with mock.patch("pase.sessions_ls.discover",
+                        return_value=discovered) as discover, \
+                mock.patch("pase.history.discover", return_value=rows):
+            state = tui.LiveState()
+            self.assertTrue(state.refresh(conn, self.cfg, now=now))
+            self.assertEqual(discover.call_count, 1)
+            self.assertNotIn("Past work 40",
+                             [view["title"] for view in state.views])
+            state.set_query("Past work 40")
+            self.assertEqual([view["title"] for view in state.views],
+                             ["Past work 40"])
+            self.assertEqual(state.history_matches, 1)
+            self.assertEqual(state.history_total, 45)
+            self.assertEqual(state.active_total, 1)
+            self.assertEqual(state.active_matches, 0)
+            state.set_query("Work live")
+            self.assertEqual([view["title"] for view in state.views],
+                             ["Work live"])
+            # Typing filters the cached catalogue: no new shell-out or scan.
+            self.assertEqual(discover.call_count, 1)
+            state.set_query("")
+            self.assertEqual(state.history_page, 0)
+            self.assertEqual(len(state.views), 20)
+            self.assertEqual(discover.call_count, 1)
+
     def test_past_summary_is_used_without_reading_events(self):
         conn = self.connect()
         now = int(time.time())

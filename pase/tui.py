@@ -34,6 +34,7 @@ import tty
 import unicodedata
 
 from . import analysis, db, history, inbox, live, summaries, sync
+from .filtering import filter_views, fold_text, view_matches, view_search_text
 
 MIN_WIDTH = 40
 MIN_HEIGHT = 10
@@ -257,54 +258,6 @@ def _value(mapping, key: str, default=None):
 # ---------------------------------------------------------------------------
 # filtering and badges
 # ---------------------------------------------------------------------------
-
-def fold_text(text: str) -> str:
-    """Lowercase and strip diacritics, so ``sincronizacion`` finds
-    ``Sincronización``."""
-    decomposed = unicodedata.normalize("NFKD", text or "")
-    plain = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return plain.casefold()
-
-
-def view_search_text(view: dict) -> str:
-    item = _value(view, "item", {}) or {}
-    statuses = _value(view, "statuses", []) or []
-    last = _value(view, "last", {}) or {}
-    return fold_text(" ".join([
-        str(_value(item, "id", "")),
-        str(_value(view, "key", "")),
-        str(_value(view, "kind", "")),
-        str(_value(view, "name", "")),
-        str(_value(view, "title", "")),
-        str(_value(view, "status", "")),
-        str(_value(view, "project", "")),
-        str(_value(view, "why", "")),
-        str(_value(view, "what", "")),
-        str(_value(view, "story", "")),
-        str(_value(view, "close_text", "")),
-        str(_value(view, "next_action", "")),
-        str(_value(view, "remaining", "")),
-        str(_value(view, "classification", "")),
-        str(_value(last, "label", "")),
-        str(_value(last, "text", "")),
-        " ".join(str(badge).strip("[]") for badge in _value(view, "badges", []) or []),
-        " ".join(str(status) for status in statuses),
-    ]))
-
-
-def view_matches(view: dict, query: str) -> bool:
-    """Every whitespace-separated term must appear somewhere in the row."""
-    terms = fold_text(query).split()
-    haystack = view_search_text(view)
-    return all(term in haystack for term in terms)
-
-
-def filter_views(views: list[dict], query: str) -> list[dict]:
-    query = (query or "").strip()
-    if not query:
-        return list(views)
-    return [view for view in views if view_matches(view, query)]
-
 
 def view_badges(view: dict) -> list[str]:
     badges = _value(view, "badges", None)
@@ -1050,6 +1003,34 @@ class LiveState(TuiState):
         self.history_has_older = False
         self.history_has_newer = False
         self.history_page_size = live.HISTORY_PAGE_SIZE
+        self.active_total = 0
+        self.active_matches = 0
+        self.history_matches = 0
+        # Full unfiltered catalogue from the last refresh so filter keystrokes
+        # never re-run discovery or heavy per-session work.
+        self._catalog_ready = False
+        self._catalog_live: list[dict] = []
+        self._catalog_past: list[dict] = []
+        self._catalog_now = 0.0
+        self._catalog_source = "sessions-ls"
+
+    def _apply_doc(self, doc: dict, keep: str) -> None:
+        self.all_views = list(doc.get("sessions") or [])
+        self.source = str(doc.get("source") or "")
+        self.history_page = int(doc.get("history_page") or 0)
+        self.history_pages = max(1, int(doc.get("history_pages") or 1))
+        self.history_total = int(doc.get("history_total") or 0)
+        self.history_has_older = bool(doc.get("history_has_older", False))
+        self.history_has_newer = bool(doc.get("history_has_newer", False))
+        self.active_total = int(doc.get("active_count") or 0)
+        self.active_matches = int(
+            doc.get("active_matches", self.active_total) or 0
+        )
+        self.history_matches = int(
+            doc.get("history_matches", self.history_total) or 0
+        )
+        self._apply(self.query, keep)
+        self.clear_cache()
 
     def refresh(self, conn, cfg, now: float | None = None) -> bool:
         keep = self.selected_id()
@@ -1059,6 +1040,7 @@ class LiveState(TuiState):
         except Exception:
             # Past history is a bonus: a broken store must not hide live rows.
             past = []
+        catalog: dict = {}
         try:
             doc = live.build(
                 conn, cfg, now=now,
@@ -1067,20 +1049,37 @@ class LiveState(TuiState):
                 past=past,
                 history_page=self.history_page,
                 history_page_size=self.history_page_size,
+                query=self.query,
+                catalog=catalog,
             )
         except Exception as exc:  # a broken discovery must not kill the screen
             self.message = f"live refresh failed: {exc}"
             return False
-        self.all_views = list(doc.get("sessions") or [])
-        self.source = str(doc.get("source") or "")
-        self.history_page = int(doc.get("history_page") or 0)
-        self.history_pages = max(1, int(doc.get("history_pages") or 1))
-        self.history_total = int(doc.get("history_total") or 0)
-        self.history_has_older = bool(doc.get("history_has_older", False))
-        self.history_has_newer = bool(doc.get("history_has_newer", False))
-        self._apply(self.query, keep)
-        self.clear_cache()
+        self._catalog_ready = True
+        self._catalog_live = list(catalog.get("live_views") or [])
+        self._catalog_past = list(catalog.get("past_views") or [])
+        self._catalog_now = float(catalog.get("now") or now)
+        self._catalog_source = str(catalog.get("source") or doc.get("source") or "")
+        self._apply_doc(doc, keep)
         return True
+
+    def set_query(self, query: str) -> None:
+        """Filter the whole catalogue, not just the page currently loaded."""
+        keep = self.selected_id()
+        self.query = query
+        if not self._catalog_ready:
+            self._apply(query, keep)
+            return
+        doc = live.compose_history_doc(
+            self._catalog_live, self._catalog_past, self._catalog_now,
+            source=self._catalog_source, page=0,
+            page_size=self.history_page_size, fill=True, query=query,
+        )
+        self._apply_doc(doc, keep)
+
+    def cancel_filter(self) -> None:
+        self.editing_filter = False
+        self.set_query(self.filter_before)
 
     def clear_history(self) -> None:
         self.history.clear()
@@ -1408,7 +1407,7 @@ HELP_LINES = (
     "  ↑ ↓ / j k      move the cursor",
     "  g / G          first / last item",
     "  1-9, 0         jump to the first ten visible rows",
-    "  /              filter (terms are ANDed, accents ignored)",
+    "  /              filter all live + past pages (ANDed, accents ignored)",
     "  PgUp / PgDn    live: previous / next page of 20 past sessions",
     "  [ / ]          same as PgUp / PgDn (Ctrl-B / Ctrl-F work too)",
     "  Enter          live: jump to the tmux pane (PASE stays open)",
@@ -2191,7 +2190,12 @@ class PaseTui:
             )
             bits = ["live" if state.history_page == 0 else "history"]
             if state.query:
-                bits.append(f"{count}/{len(state.all_views)} sessions")
+                matches = state.active_matches + state.history_matches
+                available = state.active_total + state.history_total
+                if available:
+                    bits.append(f"{matches}/{available} sessions")
+                else:
+                    bits.append(f"{count}/{len(state.all_views)} sessions")
             elif state.history_page > 0:
                 bits.append(f"{past} past")
             else:

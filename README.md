@@ -223,8 +223,11 @@ recent past conversations (OpenCode, Claude Code and pi stores) until 20. Past
 rows carry a `◇` glyph and an `[inactive]` badge; they are conversations that
 are no longer attached to a tmux pane. `PgUp`/`PgDn` (or `[`/`]`, or
 `Ctrl-B`/`Ctrl-F`) page through 20 older conversations at a time; paging back
-shows only history and the live rows return on the first page. `↑`/`↓` and
-`j`/`k` stay one-row cursor movement. `Enter` on a past row reopens that
+shows only history and the live rows return on the first page. Filtering runs
+across every live session and **every** history page, not just the page on
+screen, and then pages the matching results; the catalogue is built once per
+refresh so keystrokes re-filter it in memory without calling `sessions-ls`
+again. `↑`/`↓` and `j`/`k` stay one-row cursor movement. `Enter` on a past row reopens that
 conversation in its own agent (the same cwd) and closes PASE: inside tmux it
 replaces PASE in its pane, outside tmux it takes over the terminal. Past
 sessions are not summarized automatically; `r` reads the selected transcript
@@ -307,7 +310,7 @@ open with a status message.
 | `g` / `G` | first / last row |
 | `1`-`9`, `0` | jump to the first ten visible rows |
 | `PgUp`/`PgDn`, `[`/`]`, `Ctrl-B`/`Ctrl-F` | live: previous / next page of 20 past conversations |
-| `/` | filter: terms are ANDed and matched against key/kind/name/project/why/last/next/status; accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
+| `/` | filter: checks every live session and every past history page (terms are ANDed and matched against key/kind/name/project/why/last/next/status); accents and case are ignored (`Enter` applies, `Esc` cancels, `⌫` erases, `Ctrl-U` clears) |
 | `Enter` | live active row: jump to the tmux pane · live past row (`◇`): reopen the conversation and close PASE · returns list: open the resume briefing |
 | `→` / `l` | live/returns list: open the full detail |
 | `←` / `h` | detail/resume: back to the list · live list: no-op · returns list: switch to live |

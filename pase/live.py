@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from . import analysis, db, gitinfo, preprocess, sessions_ls, summaries, sync
+from .filtering import filter_views
 from .models import (
     ATTENTION_STATUSES,
     BLOCKED_STATUSES,
@@ -722,22 +723,9 @@ def _history_page(rows: list, active_count: int, page: int,
     )
 
 
-def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
-          git_ttl: float = 0.0, past: list | None = None,
-          history_page: int = 0,
-          history_page_size: int = HISTORY_PAGE_SIZE,
-          history_fill: bool = True) -> dict:
-    """The live list exactly as ``sessions-ls`` reports it.
-
-    Discovery is authoritative (order, status, name, age). On failure, the DB's
-    non-detached sessions are used so the view degrades instead of disappearing.
-
-    When *past* is given, a page of older conversations is appended after the
-    live rows. Their views are read-only and never shell out to git.
-    """
-    now = time.time() if now is None else now
-    if git_cache is None:
-        git_cache = {}
+def _collect_live(conn, cfg, now: float, git_cache: dict,
+                  git_ttl: float) -> tuple[list[dict], str]:
+    """Build the live rows from ``sessions-ls`` (or the DB fallback)."""
     source = "sessions-ls"
     try:
         discovered = sessions_ls.discover(cfg)
@@ -770,17 +758,11 @@ def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
             [v for v in views if v["status"] in BLOCKED_STATUSES]
             + [v for v in views if v["status"] not in BLOCKED_STATUSES]
         )
+    return views, source
 
-    doc = {
-        "generated_at": int(now),
-        "source": source,
-        "count": len(views),
-        "sessions": views,
-        "active_count": len(views),
-    }
-    if past is None:
-        return doc
 
+def _history_rows(conn, past: list, live_keys: set[str]) -> list:
+    """Merge discovered and stored past sessions, newest first."""
     # Adding sessions PASE tracked while they were live keeps history useful
     # even when a transcript or an agent database was removed.
     merged: dict[str, object] = {row.key: row for row in past}
@@ -790,40 +772,143 @@ def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
         stored = []
     for row in stored:
         merged.setdefault(row.key, row)
-    live_keys = {view["key"] for view in views}
     rows = [row for key, row in merged.items() if key not in live_keys]
     rows.sort(key=lambda row: (
         -(float(row.last_activity or 0.0)), row.key
     ))
+    return rows
 
+
+def _history_views(conn, rows: list, now: float) -> list[dict]:
+    """Build views for every past row in *rows* (summaries in one query)."""
+    try:
+        summaries = _past_summaries(conn, [row.key for row in rows])
+    except Exception:
+        summaries = {}
+    return [
+        _past_view(row, summaries.get(row.key), now) for row in rows
+    ]
+
+
+def compose_history_doc(live_views: list[dict], past_views: list[dict],
+                        now: float, *, source: str, page: int = 0,
+                        page_size: int = HISTORY_PAGE_SIZE,
+                        fill: bool = True, query: str = "") -> dict:
+    """Filter and page an already-built live + past catalogue.
+
+    The filter runs over **every** past conversation, not only the page that
+    happened to be loaded, and pagination then slices the matching rows.
+    """
+    query = (query or "").strip()
+    if query:
+        matched_live = filter_views(live_views, query)
+        matched_past = filter_views(past_views, query)
+    else:
+        matched_live = list(live_views)
+        matched_past = list(past_views)
+    page_views, page, pages, has_older, has_newer = _history_page(
+        matched_past, len(matched_live), page, page_size, fill=fill
+    )
+    # Page 0 mixes live rows with the newest history. Older pages are history
+    # only: paging back should not keep the same live rows pinned on screen.
+    sessions = (
+        matched_live + page_views
+        if page == 0 or not fill
+        else page_views
+    )
+    doc = {
+        "generated_at": int(now),
+        "source": source,
+        "count": len(sessions),
+        "sessions": sessions,
+        "active_count": len(live_views),
+        "history_page": page,
+        "history_pages": pages,
+        "history_total": len(past_views),
+        "history_page_size": max(1, int(page_size or HISTORY_PAGE_SIZE)),
+        "history_has_older": has_older,
+        "history_has_newer": has_newer,
+    }
+    if query:
+        doc.update({
+            "active_matches": len(matched_live),
+            "history_matches": len(matched_past),
+        })
+    return doc
+
+
+def build(conn, cfg, now: float | None = None, git_cache: dict | None = None,
+          git_ttl: float = 0.0, past: list | None = None,
+          history_page: int = 0,
+          history_page_size: int = HISTORY_PAGE_SIZE,
+          history_fill: bool = True, query: str = "",
+          catalog: dict | None = None) -> dict:
+    """The live list exactly as ``sessions-ls`` reports it.
+
+    Discovery is authoritative (order, status, name, age). On failure, the DB's
+    non-detached sessions are used so the view degrades instead of disappearing.
+
+    When *past* is given, a page of older conversations is appended after the
+    live rows. Their views are read-only and never shell out to git. With a
+    *query* (or a *catalog* dict, used by the TUI for instant in-memory
+    filtering) every past conversation is checked, and pagination slices the
+    matches. Filling *catalog* exposes the unfiltered catalogue for later
+    keystrokes without another discovery.
+    """
+    now = time.time() if now is None else now
+    if git_cache is None:
+        git_cache = {}
+    views, source = _collect_live(conn, cfg, now, git_cache, git_ttl)
+    if catalog is not None:
+        catalog["live_views"] = list(views)
+        catalog["source"] = source
+        catalog["now"] = now
+
+    if past is None:
+        return {
+            "generated_at": int(now),
+            "source": source,
+            "count": len(views),
+            "sessions": views,
+            "active_count": len(views),
+        }
+
+    rows = _history_rows(conn, past, {view["key"] for view in views})
+    query = (query or "").strip()
+    if catalog is not None or query:
+        past_views = _history_views(conn, rows, now)
+        if catalog is not None:
+            catalog["past_rows"] = list(rows)
+            catalog["past_views"] = list(past_views)
+        return compose_history_doc(
+            views, past_views, now, source=source,
+            page=history_page, page_size=history_page_size,
+            fill=history_fill, query=query,
+        )
+
+    # CLI --history without a filter: only summarize the rows on this page.
     page_rows, page, pages, has_older, has_newer = _history_page(
         rows, len(views), history_page, history_page_size, fill=history_fill
     )
-    try:
-        summaries = _past_summaries(conn, [row.key for row in page_rows])
-    except Exception:
-        summaries = {}
-    history_views = [
-        _past_view(row, summaries.get(row.key), now) for row in page_rows
-    ]
-    # Page 0 mixes live rows with the newest history. Older pages are history
-    # only: paging back should not keep the same live rows pinned on screen.
+    history_views = _history_views(conn, page_rows, now)
     sessions = (
         views + history_views
         if page == 0 or not history_fill
         else history_views
     )
-    doc.update({
-        "sessions": sessions,
+    return {
+        "generated_at": int(now),
+        "source": source,
         "count": len(sessions),
+        "sessions": sessions,
+        "active_count": len(views),
         "history_page": page,
         "history_pages": pages,
         "history_total": len(rows),
         "history_page_size": max(1, int(history_page_size or HISTORY_PAGE_SIZE)),
         "history_has_older": has_older,
         "history_has_newer": has_newer,
-    })
-    return doc
+    }
 
 
 def find(conn, cfg, ref: str, now: float | None = None) -> dict | None:
